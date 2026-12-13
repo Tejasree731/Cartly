@@ -1,10 +1,12 @@
 import express from "express";
 import cors from "cors";
 import prisma from "./config/prisma.js";
+import passport from "./config/passport.js";
 import productRoutes from "./routes/product.routes.js";
 import categoryRoutes from "./routes/category.routes.js";
 import supplierRoutes from "./routes/supplier.routes.js";
 import forecastRoutes from "./routes/forecast.routes.js";
+import authRoutes from "./routes/auth.routes.js";
 
 const app = express();
 
@@ -13,6 +15,7 @@ app.use(cors({
 }));
 
 app.use(express.json({ limit: "100kb" }));
+app.use(passport.initialize());
 
 app.get("/api/health", async (req, res) => {
   try {
@@ -33,6 +36,7 @@ app.get("/api/health", async (req, res) => {
   }
 });
 
+app.use("/api/auth", authRoutes);
 app.use("/api/products", productRoutes);
 app.use("/api/categories", categoryRoutes);
 app.use("/api/suppliers", supplierRoutes);
