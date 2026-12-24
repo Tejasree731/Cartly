@@ -1,3 +1,4 @@
+import { Prisma } from "@prisma/client";
 import prisma from "../config/prisma.js";
 
 const PRODUCT_INCLUDE = {
@@ -159,9 +160,23 @@ export async function createProduct(data) {
  * @returns {Promise<object[]>} Matching active products ordered by newest first.
  */
 export async function getProducts({ search = "", lowStock = false } = {}) {
+  let lowStockIds = null;
+
+  if (lowStock) {
+    const rows = await prisma.$queryRaw(Prisma.sql`
+      SELECT id FROM products
+      WHERE "isActive" = true AND stock <= "minStock"
+    `);
+    lowStockIds = rows.map((r) => Number(r.id));
+    if (lowStockIds.length === 0) {
+      return [];
+    }
+  }
+
   const products = await prisma.product.findMany({
     where: {
       isActive: true,
+      ...(lowStockIds ? { id: { in: lowStockIds } } : {}),
       ...(search
         ? {
             OR: [
@@ -173,30 +188,19 @@ export async function getProducts({ search = "", lowStock = false } = {}) {
         : {})
     },
     include: PRODUCT_INCLUDE,
-    orderBy: { createdAt: "desc" }
+    orderBy: lowStock ? [{ stock: "asc" }, { name: "asc" }] : { createdAt: "desc" }
   });
 
-  const formatted = products.map(formatProduct);
-
-  if (lowStock) {
-    return formatted.filter((product) => product.isLowStock);
-  }
-
-  return formatted;
+  return products.map(formatProduct);
 }
 
 /**
  * Lists all active products whose stock is at or below minStock.
+ * Filtered directly in PostgreSQL.
  * @returns {Promise<object[]>} Low-stock products ordered by lowest stock first.
  */
 export async function getLowStockProducts() {
-  const products = await prisma.product.findMany({
-    where: { isActive: true },
-    include: PRODUCT_INCLUDE,
-    orderBy: [{ stock: "asc" }, { name: "asc" }]
-  });
-
-  return products.map(formatProduct).filter((product) => product.isLowStock);
+  return getProducts({ lowStock: true });
 }
 
 /**
@@ -255,6 +259,49 @@ export async function updateProduct(id, data) {
   });
 
   return formatProduct(product);
+}
+
+/**
+ * Adjusts or sets an active product's stock atomically while preventing negative stock.
+ * @param {number} id - Product ID.
+ * @param {{ mode: "ADD" | "SUBTRACT" | "SET", quantity: number }} adjustment - Stock adjustment instruction.
+ * @returns {Promise<object>} Updated product record.
+ */
+export async function adjustProductStock(id, { mode, quantity }) {
+  return prisma.$transaction(async (tx) => {
+    const existing = await tx.product.findFirst({
+      where: { id, isActive: true },
+      select: { id: true, name: true, stock: true }
+    });
+
+    if (!existing) {
+      throw createHttpError("Product not found", 404);
+    }
+
+    let nextStock = existing.stock;
+    if (mode === "ADD") {
+      nextStock = existing.stock + quantity;
+    } else if (mode === "SUBTRACT") {
+      nextStock = existing.stock - quantity;
+    } else if (mode === "SET") {
+      nextStock = quantity;
+    }
+
+    if (nextStock < 0) {
+      throw createHttpError(
+        `Stock cannot go below 0 for "${existing.name}". Current stock: ${existing.stock}`,
+        400
+      );
+    }
+
+    const updated = await tx.product.update({
+      where: { id },
+      data: { stock: nextStock },
+      include: PRODUCT_INCLUDE
+    });
+
+    return formatProduct(updated);
+  });
 }
 
 /**

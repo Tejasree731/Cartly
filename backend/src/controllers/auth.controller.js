@@ -304,15 +304,21 @@ export function googleAuth(req, res, next) {
  * @param {import("express").NextFunction} next - Express next callback.
  */
 export function googleCallback(req, res, next) {
+  const clientUrl = (process.env.CLIENT_URL || "http://localhost:5173").replace(/\/+$/, "");
+  const wantsJson = req.query.format === "json" || req.headers.accept?.includes("application/json");
+
   if (!ensureGoogleOAuthReady(res)) {
     return;
   }
 
   if (req.query.error) {
-    return res.status(401).json({
-      success: false,
-      message: "Google sign-in was cancelled or denied"
-    });
+    if (wantsJson) {
+      return res.status(401).json({
+        success: false,
+        message: "Google sign-in was cancelled or denied"
+      });
+    }
+    return res.redirect(`${clientUrl}/login?error=${encodeURIComponent("Google sign-in was cancelled or denied")}`);
   }
 
   return passport.authenticate(
@@ -320,35 +326,40 @@ export function googleCallback(req, res, next) {
     { session: false },
     (error, authResult, info) => {
       if (error) {
-        if (error.statusCode) {
+        const message =
+          error.statusCode
+            ? error.message
+            : error.name === "TokenError" || error.name === "InternalOAuthError"
+              ? "Google OAuth verification failed"
+              : "Google authentication failed";
+
+        if (wantsJson) {
+          if (error.statusCode) return handleError(res, error);
+          if (error.name === "TokenError" || error.name === "InternalOAuthError") {
+            return res.status(401).json({ success: false, message });
+          }
           return handleError(res, error);
         }
-
-        if (
-          error.name === "TokenError" ||
-          error.name === "InternalOAuthError"
-        ) {
-          return res.status(401).json({
-            success: false,
-            message: "Google OAuth verification failed"
-          });
-        }
-
-        return handleError(res, error);
+        return res.redirect(`${clientUrl}/login?error=${encodeURIComponent(message)}`);
       }
 
       if (!authResult) {
-        return res.status(401).json({
-          success: false,
-          message: info?.message || "Google authentication failed"
+        const message = info?.message || "Google authentication failed";
+        if (wantsJson) {
+          return res.status(401).json({ success: false, message });
+        }
+        return res.redirect(`${clientUrl}/login?error=${encodeURIComponent(message)}`);
+      }
+
+      if (wantsJson) {
+        return res.status(200).json({
+          success: true,
+          message: "Google login successful",
+          data: authResult
         });
       }
 
-      return res.status(200).json({
-        success: true,
-        message: "Google login successful",
-        data: authResult
-      });
+      return res.redirect(`${clientUrl}/auth/callback?token=${encodeURIComponent(authResult.token)}`);
     }
   )(req, res, next);
 }

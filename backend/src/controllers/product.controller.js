@@ -68,6 +68,17 @@ const updateProductSchema = productBaseSchema
   .omit({ stock: true })
   .partial();
 
+const adjustStockSchema = z.object({
+  mode: z.enum(["ADD", "SUBTRACT", "SET"], {
+    message: "mode must be ADD, SUBTRACT, or SET"
+  }),
+  quantity: z.coerce
+    .number({ message: "quantity must be a valid integer" })
+    .int("quantity must be an integer")
+    .min(0, "quantity cannot be negative")
+    .max(1000000, "quantity exceeds limit")
+});
+
 /**
  * Parses and validates a positive safe integer route parameter.
  * @param {string} value - Raw ID parameter value.
@@ -245,6 +256,44 @@ export async function updateProduct(req, res) {
     return res.status(200).json({
       success: true,
       message: "Product updated successfully",
+      data: product
+    });
+  } catch (error) {
+    return handleError(res, error);
+  }
+}
+
+/**
+ * Adjusts or restocks an active product's inventory (PATCH /api/products/:id/stock, ADMIN only).
+ * @param {import("express").Request} req - Express request object.
+ * @param {import("express").Response} res - Express response object.
+ */
+export async function adjustProductStock(req, res) {
+  const id = parseId(req.params.id);
+
+  if (!id) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid product ID"
+    });
+  }
+
+  const parsed = adjustStockSchema.safeParse(req.body);
+
+  if (!parsed.success) {
+    return res.status(400).json({
+      success: false,
+      message: "Validation failed",
+      errors: parsed.error.issues
+    });
+  }
+
+  try {
+    const product = await productService.adjustProductStock(id, parsed.data);
+
+    return res.status(200).json({
+      success: true,
+      message: "Product stock updated successfully",
       data: product
     });
   } catch (error) {

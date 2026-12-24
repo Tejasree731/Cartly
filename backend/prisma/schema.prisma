@@ -117,9 +117,13 @@ model Customer {
   phone     String?  @unique @db.VarChar(20)
   email     String?  @unique @db.VarChar(255)
   address   String?
+  isActive  Boolean  @default(true)
   createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
   sales     Sale[]
 
+  @@index([name])
+  @@index([isActive])
   @@map("customers")
 }
 
