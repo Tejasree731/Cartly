@@ -12,6 +12,7 @@ import {
   CheckCircle2
 } from "lucide-react";
 import { api } from "../lib/api";
+import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
 import { Badge, Button, Card, EmptyState, PageHeader, Spinner } from "../components/ui";
 import ReceiptModal from "../components/ReceiptModal";
@@ -24,10 +25,15 @@ const PAYMENT_OPTIONS = [
 ];
 
 export default function POSPage() {
+  const { isAdmin } = useAuth();
   const toast = useToast();
   const [products, setProducts] = useState([]);
   const [categories, setCategories] = useState([]);
   const [customers, setCustomers] = useState([]);
+  const [salesConfig, setSalesConfig] = useState({
+    taxRatePercent: 5,
+    cashierMaxDiscountPercent: 10
+  });
   const [loading, setLoading] = useState(true);
 
   const [search, setSearch] = useState("");
@@ -36,20 +42,26 @@ export default function POSPage() {
   const [customerId, setCustomerId] = useState("");
   const [paymentMethod, setPaymentMethod] = useState("UPI");
   const [discount, setDiscount] = useState("0");
-  const [taxRate, setTaxRate] = useState("5");
   const [checkingOut, setCheckingOut] = useState(false);
   const [receiptSale, setReceiptSale] = useState(null);
 
   async function loadCatalog() {
     try {
-      const [prodRes, catRes, custRes] = await Promise.all([
+      const [prodRes, catRes, custRes, configRes] = await Promise.all([
         api.getProducts(),
         api.getCategories(),
-        api.getCustomers()
+        api.getCustomers(),
+        api.getSalesConfig().catch(() => null)
       ]);
       setProducts(prodRes.data || []);
       setCategories(catRes.data || []);
       setCustomers(custRes.data || []);
+      if (configRes?.data) {
+        setSalesConfig({
+          taxRatePercent: Number(configRes.data.taxRatePercent ?? 5),
+          cashierMaxDiscountPercent: Number(configRes.data.cashierMaxDiscountPercent ?? 10)
+        });
+      }
     } catch (err) {
       toast.error(err.message || "Failed to load POS catalog");
     } finally {
@@ -132,21 +144,33 @@ export default function POSPage() {
     () => cart.reduce((sum, i) => sum + Number(i.product.sellPrice) * i.quantity, 0),
     [cart]
   );
-  const discountVal = Math.max(0, Math.min(subtotal, Number(discount) || 0));
+  const rawDiscount = Math.max(0, Number(discount) || 0);
+  const maxCashierDiscount =
+    Math.round(((subtotal * salesConfig.cashierMaxDiscountPercent) / 100 + Number.EPSILON) * 100) / 100;
+  const maxAllowedDiscount = isAdmin ? subtotal : Math.min(subtotal, maxCashierDiscount);
+  const discountVal = Math.min(rawDiscount, maxAllowedDiscount);
+  const discountExceedsCashierCap = !isAdmin && subtotal > 0 && rawDiscount > maxCashierDiscount;
+
   const taxable = Math.max(0, subtotal - discountVal);
-  const taxRateVal = Math.max(0, Math.min(100, Number(taxRate) || 0));
+  const taxRateVal = salesConfig.taxRatePercent;
   const taxVal = Math.round(((taxable * taxRateVal) / 100 + Number.EPSILON) * 100) / 100;
   const grandTotal = Math.round((taxable + taxVal + Number.EPSILON) * 100) / 100;
 
   async function handleCheckout() {
     if (cart.length === 0) return;
+    if (discountExceedsCashierCap) {
+      toast.error(
+        `Cashiers can apply at most ${salesConfig.cashierMaxDiscountPercent}% discount (${formatCurrency(maxCashierDiscount)})`
+      );
+      return;
+    }
+
     setCheckingOut(true);
     try {
       const res = await api.createSale({
         paymentMethod,
         customerId: customerId ? Number(customerId) : null,
         discount: discountVal,
-        taxRate: taxRateVal,
         items: cart.map((i) => ({ productId: i.product.id, quantity: i.quantity }))
       });
       toast.success(`Sale ${res.data.invoiceNumber} completed!`);
@@ -365,34 +389,35 @@ export default function POSPage() {
 
           {/* Totals & Payment */}
           <div className="p-4 border-t border-slate-100 bg-slate-50/50 space-y-3">
-            <div className="grid grid-cols-2 gap-2.5">
-              <div>
-                <label className="text-[11px] font-medium text-slate-500 block mb-1">
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[11px] font-medium text-slate-500">
                   Discount (₹)
                 </label>
-                <input
-                  type="number"
-                  min="0"
-                  step="1"
-                  value={discount}
-                  onChange={(e) => setDiscount(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs tabular-nums focus:outline-none focus:ring-2 focus:ring-emerald-500/25"
-                />
+                {!isAdmin && subtotal > 0 && (
+                  <span className="text-[10px] text-slate-400">
+                    Max {salesConfig.cashierMaxDiscountPercent}% ({formatCurrency(maxCashierDiscount)})
+                  </span>
+                )}
               </div>
-              <div>
-                <label className="text-[11px] font-medium text-slate-500 block mb-1">
-                  GST / Tax (%)
-                </label>
-                <input
-                  type="number"
-                  min="0"
-                  max="100"
-                  step="0.5"
-                  value={taxRate}
-                  onChange={(e) => setTaxRate(e.target.value)}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs tabular-nums focus:outline-none focus:ring-2 focus:ring-emerald-500/25"
-                />
-              </div>
+              <input
+                type="number"
+                min="0"
+                step="1"
+                value={discount}
+                onChange={(e) => setDiscount(e.target.value)}
+                className={cn(
+                  "w-full rounded-lg border bg-white px-2.5 py-1.5 text-xs tabular-nums focus:outline-none focus:ring-2",
+                  discountExceedsCashierCap
+                    ? "border-rose-400 focus:ring-rose-500/25"
+                    : "border-slate-200 focus:ring-emerald-500/25"
+                )}
+              />
+              {discountExceedsCashierCap && (
+                <p className="text-[11px] text-rose-600 mt-1">
+                  Exceeds cashier discount limit ({salesConfig.cashierMaxDiscountPercent}% max).
+                </p>
+              )}
             </div>
 
             <div>
@@ -433,7 +458,7 @@ export default function POSPage() {
                 </div>
               )}
               <div className="flex justify-between text-slate-500">
-                <span>Tax ({taxRateVal}%)</span>
+                <span>GST / Tax ({taxRateVal}%)</span>
                 <span className="tabular-nums">{formatCurrency(taxVal)}</span>
               </div>
               <div className="flex justify-between text-base font-bold text-slate-900 pt-1.5">
@@ -445,7 +470,7 @@ export default function POSPage() {
             <Button
               size="lg"
               className="w-full"
-              disabled={cart.length === 0}
+              disabled={cart.length === 0 || discountExceedsCashierCap}
               loading={checkingOut}
               onClick={handleCheckout}
             >
@@ -464,4 +489,3 @@ export default function POSPage() {
     </div>
   );
 }
-

@@ -116,6 +116,7 @@ export const api = {
   deleteCustomer: (id) => apiRequest(`/api/customers/${id}`, { method: "DELETE" }),
 
   // Sales / POS
+  getSalesConfig: () => apiRequest("/api/sales/config"),
   getSales: (params = {}) => {
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {

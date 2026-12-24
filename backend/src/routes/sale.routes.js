@@ -1,5 +1,6 @@
 import { Router } from "express";
 import {
+  getSalesConfig,
   createSale,
   getSales,
   getSaleById,
@@ -12,7 +13,8 @@ const router = Router();
 
 router.use(authenticate);
 
-// Both ADMIN and CASHIER can process POS sales and view receipts
+// Both ADMIN and CASHIER can read POS settings, process sales, and view receipts
+router.get("/config", authorizeRoles("ADMIN", "CASHIER"), getSalesConfig);
 router.get("/", authorizeRoles("ADMIN", "CASHIER"), getSales);
 router.get("/:id", authorizeRoles("ADMIN", "CASHIER"), getSaleById);
 router.post("/", authorizeRoles("ADMIN", "CASHIER"), createSale);
