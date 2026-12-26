@@ -1,12 +1,17 @@
 import crypto from "crypto";
 import { Prisma } from "@prisma/client";
 import prisma from "../config/prisma.js";
+import { recordStockMovements } from "./inventory.service.js";
+import {
+  buildStoreDateRangeFilter,
+  formatLocalDate,
+  getStoreTimezone
+} from "../utils/timezone.js";
 
 const ZERO = new Prisma.Decimal(0);
 const HUNDRED = new Prisma.Decimal(100);
 const DEFAULT_TAX_RATE_PERCENT = "5";
 const DEFAULT_CASHIER_MAX_DISCOUNT_PERCENT = "10";
-const DEFAULT_TIMEZONE = "Asia/Kolkata";
 const TX_OPTIONS = { maxWait: 5000, timeout: 15000 };
 
 const SALE_INCLUDE = {
@@ -84,90 +89,12 @@ export function getSalesConfig() {
     DEFAULT_CASHIER_MAX_DISCOUNT_PERCENT,
     "CASHIER_MAX_DISCOUNT_PERCENT"
   );
-  const storeTimezone = process.env.STORE_TIMEZONE?.trim() || DEFAULT_TIMEZONE;
 
   return {
     taxRatePercent: taxRatePercent.toNumber(),
     cashierMaxDiscountPercent: cashierMaxDiscountPercent.toNumber(),
-    storeTimezone
+    storeTimezone: getStoreTimezone()
   };
-}
-
-/**
- * Formats a Date as YYYY-MM-DD in the configured store timezone.
- * @param {Date} date - JavaScript Date instance.
- * @param {string} timeZone - IANA timezone identifier.
- * @returns {string} ISO date string in the store timezone.
- */
-function formatLocalDate(date, timeZone) {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit"
-  }).format(date);
-}
-
-/**
- * Adds a whole number of calendar days to an ISO YYYY-MM-DD date string.
- * @param {string} isoDate - Date string in YYYY-MM-DD format.
- * @param {number} days - Number of days to add.
- * @returns {string} Resulting YYYY-MM-DD string.
- */
-function addIsoDays(isoDate, days) {
-  const d = new Date(`${isoDate}T00:00:00.000Z`);
-  d.setUTCDate(d.getUTCDate() + days);
-  return d.toISOString().slice(0, 10);
-}
-
-/**
- * Computes the timezone offset in milliseconds for an instant in an IANA timezone.
- * @param {Date} utcDate - Instant in UTC.
- * @param {string} timeZone - IANA timezone identifier.
- * @returns {number} Offset in milliseconds (local - UTC).
- */
-function getTimezoneOffsetMs(utcDate, timeZone) {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23"
-  }).formatToParts(utcDate);
-
-  const map = {};
-  for (const part of parts) {
-    if (part.type !== "literal") {
-      map[part.type] = Number(part.value);
-    }
-  }
-
-  const localAsUtc = Date.UTC(
-    map.year,
-    map.month - 1,
-    map.day,
-    map.hour,
-    map.minute,
-    map.second
-  );
-  return localAsUtc - Math.floor(utcDate.getTime() / 1000) * 1000;
-}
-
-/**
- * Converts the start of a local calendar day (00:00:00.000 in `timeZone`) into a UTC Date.
- * Uses two-pass adjustment to stay exact across DST transitions.
- * @param {string} isoDate - Local date string in YYYY-MM-DD format.
- * @param {string} timeZone - IANA timezone identifier.
- * @returns {Date} Exact UTC Date representing 00:00:00.000 in `timeZone`.
- */
-function zonedStartOfDayToUtc(isoDate, timeZone) {
-  const [year, month, day] = isoDate.split("-").map(Number);
-  const wallUtcMs = Date.UTC(year, month - 1, day, 0, 0, 0, 0);
-  const pass1 = new Date(wallUtcMs - getTimezoneOffsetMs(new Date(wallUtcMs), timeZone));
-  return new Date(wallUtcMs - getTimezoneOffsetMs(pass1, timeZone));
 }
 
 /**
@@ -188,10 +115,11 @@ function mergeAndSortCartItems(items) {
 
 /**
  * Creates a completed POS sale inside an atomic database transaction:
- * - Uses authoritative DB sellPrice and server-side TAX_RATE_PERCENT (ignores any client pricing/tax)
+ * - Uses authoritative DB sellPrice, snapshots costPrice & lineTotal, and applies server TAX_RATE_PERCENT
  * - Enforces CASHIER_MAX_DISCOUNT_PERCENT for CASHIER role
  * - Locks and decrements product stock in ascending productId order to prevent deadlocks and overselling
  * - Generates a deterministic collision-free invoiceNumber from the sale primary key
+ * - Writes SALE StockMovement ledger rows for every item
  * @param {{ paymentMethod: "CASH" | "CARD" | "UPI", customerId?: number | null, discount?: number, items: { productId: number, quantity: number }[] }} input
  * @param {number} userId - Authenticated user's ID.
  * @param {"ADMIN" | "CASHIER"} userRole - Authenticated user's role.
@@ -215,7 +143,7 @@ export async function createSale(input, userId, userRole) {
     DEFAULT_CASHIER_MAX_DISCOUNT_PERCENT,
     "CASHIER_MAX_DISCOUNT_PERCENT"
   );
-  const storeTimezone = process.env.STORE_TIMEZONE?.trim() || DEFAULT_TIMEZONE;
+  const storeTimezone = getStoreTimezone();
 
   return prisma.$transaction(async (tx) => {
     if (input.customerId) {
@@ -228,9 +156,9 @@ export async function createSale(input, userId, userRole) {
       }
     }
 
-    // Lock product rows in ascending ID order before checking stock & prices to avoid deadlocks.
+    // Lock product rows in ascending ID order before checking stock, sellPrice, and buyPrice.
     const lockedProducts = await tx.$queryRaw(Prisma.sql`
-      SELECT id, name, "sellPrice", stock, "isActive"
+      SELECT id, name, "buyPrice", "sellPrice", stock, "isActive"
       FROM products
       WHERE id IN (${Prisma.join(productIds)})
       ORDER BY id ASC
@@ -241,6 +169,7 @@ export async function createSale(input, userId, userRole) {
 
     let subtotal = ZERO;
     const saleItemsData = [];
+    const movementDrafts = [];
 
     for (const item of mergedItems) {
       const product = productMap.get(item.productId);
@@ -251,20 +180,34 @@ export async function createSale(input, userId, userRole) {
         );
       }
 
-      if (Number(product.stock) < item.quantity) {
+      const stockBefore = Number(product.stock);
+      if (stockBefore < item.quantity) {
         throw createHttpError(
-          `Insufficient stock for "${product.name}". Available: ${product.stock}, requested: ${item.quantity}`,
+          `Insufficient stock for "${product.name}". Available: ${stockBefore}, requested: ${item.quantity}`,
           400
         );
       }
 
       const unitPrice = new Prisma.Decimal(product.sellPrice);
-      subtotal = subtotal.plus(unitPrice.mul(item.quantity));
+      const costPrice = new Prisma.Decimal(product.buyPrice);
+      const lineTotal = unitPrice
+        .mul(item.quantity)
+        .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+      subtotal = subtotal.plus(lineTotal);
 
       saleItemsData.push({
         productId: Number(product.id),
         quantity: item.quantity,
-        unitPrice
+        unitPrice,
+        costPrice,
+        lineTotal
+      });
+
+      movementDrafts.push({
+        productId: Number(product.id),
+        quantity: -item.quantity,
+        stockBefore,
+        stockAfter: stockBefore - item.quantity
       });
     }
 
@@ -342,11 +285,27 @@ export async function createSale(input, userId, userRole) {
 
     const invoiceNumber = `INV-${ymd}-${String(created.id).padStart(6, "0")}`;
 
-    return tx.sale.update({
+    const updatedSale = await tx.sale.update({
       where: { id: created.id },
       data: { invoiceNumber },
       include: SALE_INCLUDE
     });
+
+    await recordStockMovements(
+      tx,
+      movementDrafts.map((m) => ({
+        type: "SALE",
+        quantity: m.quantity,
+        stockBefore: m.stockBefore,
+        stockAfter: m.stockAfter,
+        note: `Sale ${invoiceNumber}`,
+        productId: m.productId,
+        saleId: created.id,
+        userId
+      }))
+    );
+
+    return updatedSale;
   }, TX_OPTIONS);
 }
 
@@ -364,19 +323,11 @@ export async function getSales({
   page = 1,
   limit = 20
 } = {}) {
-  const storeTimezone = process.env.STORE_TIMEZONE?.trim() || DEFAULT_TIMEZONE;
-
-  const createdAtFilter =
-    startDate || endDate
-      ? {
-          ...(startDate
-            ? { gte: zonedStartOfDayToUtc(startDate, storeTimezone) }
-            : {}),
-          ...(endDate
-            ? { lt: zonedStartOfDayToUtc(addIsoDays(endDate, 1), storeTimezone) }
-            : {})
-        }
-      : undefined;
+  const createdAtFilter = buildStoreDateRangeFilter(
+    startDate,
+    endDate,
+    getStoreTimezone()
+  );
 
   const where = {
     ...(status ? { status } : {}),
@@ -453,13 +404,14 @@ export async function getSaleById(id) {
 }
 
 /**
- * Transitions a COMPLETED sale to CANCELLED or REFUNDED in a race-safe atomic update
- * and restores product stock in ascending productId order to prevent deadlocks.
+ * Transitions a COMPLETED sale to CANCELLED or REFUNDED in a race-safe atomic update,
+ * restores product stock in ascending productId order, and writes RETURN ledger rows.
  * @param {number} id - Sale primary key.
  * @param {"CANCELLED" | "REFUNDED"} status - Target status.
+ * @param {number} userId - Authenticated admin user's ID.
  * @returns {Promise<object>} Updated sale record.
  */
-export async function updateSaleStatus(id, status) {
+export async function updateSaleStatus(id, status, userId) {
   return prisma.$transaction(async (tx) => {
     // Atomic compare-and-set: only one concurrent caller can transition from COMPLETED.
     const transitioned = await tx.sale.updateMany({
@@ -495,10 +447,17 @@ export async function updateSaleStatus(id, status) {
       const sortedItems = mergeAndSortCartItems(sale.items);
       const sortedIds = sortedItems.map((i) => i.productId);
 
-      // Lock product rows in ascending ID order before bulk restoring stock.
-      await tx.$queryRaw(Prisma.sql`
-        SELECT id FROM products WHERE id IN (${Prisma.join(sortedIds)}) ORDER BY id ASC FOR UPDATE
+      // Lock product rows in ascending ID order and read exact stockBefore values.
+      const lockedProducts = await tx.$queryRaw(Prisma.sql`
+        SELECT id, stock
+        FROM products
+        WHERE id IN (${Prisma.join(sortedIds)})
+        ORDER BY id ASC
+        FOR UPDATE
       `);
+      const stockMap = new Map(
+        lockedProducts.map((p) => [Number(p.id), Number(p.stock)])
+      );
 
       const values = Prisma.join(
         sortedItems.map((i) => Prisma.sql`(${i.productId}::int, ${i.quantity}::int)`)
@@ -510,6 +469,23 @@ export async function updateSaleStatus(id, status) {
         FROM (VALUES ${values}) AS v(id, qty)
         WHERE p.id = v.id
       `);
+
+      await recordStockMovements(
+        tx,
+        sortedItems.map((item) => {
+          const stockBefore = stockMap.get(item.productId) ?? 0;
+          return {
+            type: "RETURN",
+            quantity: item.quantity,
+            stockBefore,
+            stockAfter: stockBefore + item.quantity,
+            note: `Sale ${sale.invoiceNumber} ${status.toLowerCase()}`,
+            productId: item.productId,
+            saleId: sale.id,
+            userId
+          };
+        })
+      );
     }
 
     return sale;

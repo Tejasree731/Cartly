@@ -76,7 +76,17 @@ const adjustStockSchema = z.object({
     .number({ message: "quantity must be a valid integer" })
     .int("quantity must be an integer")
     .min(0, "quantity cannot be negative")
-    .max(1000000, "quantity exceeds limit")
+    .max(1000000, "quantity exceeds limit"),
+  type: z
+    .enum(["ADJUSTMENT", "PURCHASE"], {
+      message: "type must be ADJUSTMENT or PURCHASE"
+    })
+    .default("ADJUSTMENT"),
+  note: z
+    .string({ message: "Adjustment reason/note is required" })
+    .trim()
+    .min(3, "Reason/note must be at least 3 characters")
+    .max(255, "Reason/note must not exceed 255 characters")
 });
 
 /**
@@ -90,47 +100,12 @@ function parseId(value) {
 }
 
 /**
- * Maps service and Prisma errors to consistent JSON HTTP responses.
- * @param {import("express").Response} res - Express response object.
- * @param {Error & { statusCode?: number, code?: string }} error - Thrown error.
- * @returns {import("express").Response} JSON error response.
- */
-function handleError(res, error) {
-  if (error.statusCode) {
-    return res.status(error.statusCode).json({
-      success: false,
-      message: error.message
-    });
-  }
-
-  if (error.code === "P2002") {
-    return res.status(409).json({
-      success: false,
-      message: "SKU or barcode already exists"
-    });
-  }
-
-  if (error.code === "P2025") {
-    return res.status(404).json({
-      success: false,
-      message: "Product not found"
-    });
-  }
-
-  console.error("Product controller error:", error);
-
-  return res.status(500).json({
-    success: false,
-    message: "Internal server error"
-  });
-}
-
-/**
  * Creates a new product (POST /api/products, ADMIN only).
  * @param {import("express").Request} req - Express request object.
  * @param {import("express").Response} res - Express response object.
+ * @param {import("express").NextFunction} next - Express next callback.
  */
-export async function createProduct(req, res) {
+export async function createProduct(req, res, next) {
   const parsed = createProductSchema.safeParse(req.body);
 
   if (!parsed.success) {
@@ -142,7 +117,7 @@ export async function createProduct(req, res) {
   }
 
   try {
-    const product = await productService.createProduct(parsed.data);
+    const product = await productService.createProduct(parsed.data, req.user.id);
 
     return res.status(201).json({
       success: true,
@@ -150,7 +125,7 @@ export async function createProduct(req, res) {
       data: product
     });
   } catch (error) {
-    return handleError(res, error);
+    return next(error);
   }
 }
 
@@ -158,8 +133,9 @@ export async function createProduct(req, res) {
  * Lists active products with optional search and lowStock filter (GET /api/products, ADMIN & CASHIER).
  * @param {import("express").Request} req - Express request object.
  * @param {import("express").Response} res - Express response object.
+ * @param {import("express").NextFunction} next - Express next callback.
  */
-export async function getProducts(req, res) {
+export async function getProducts(req, res, next) {
   try {
     const search =
       typeof req.query.search === "string"
@@ -175,7 +151,7 @@ export async function getProducts(req, res) {
       data: products
     });
   } catch (error) {
-    return handleError(res, error);
+    return next(error);
   }
 }
 
@@ -183,8 +159,9 @@ export async function getProducts(req, res) {
  * Lists active products at or below minStock (GET /api/products/low-stock, ADMIN & CASHIER).
  * @param {import("express").Request} _req - Express request object.
  * @param {import("express").Response} res - Express response object.
+ * @param {import("express").NextFunction} next - Express next callback.
  */
-export async function getLowStockProducts(_req, res) {
+export async function getLowStockProducts(_req, res, next) {
   try {
     const products = await productService.getLowStockProducts();
 
@@ -194,7 +171,7 @@ export async function getLowStockProducts(_req, res) {
       data: products
     });
   } catch (error) {
-    return handleError(res, error);
+    return next(error);
   }
 }
 
@@ -202,8 +179,9 @@ export async function getLowStockProducts(_req, res) {
  * Retrieves a single active product by ID (GET /api/products/:id, ADMIN & CASHIER).
  * @param {import("express").Request} req - Express request object.
  * @param {import("express").Response} res - Express response object.
+ * @param {import("express").NextFunction} next - Express next callback.
  */
-export async function getProductById(req, res) {
+export async function getProductById(req, res, next) {
   const id = parseId(req.params.id);
 
   if (!id) {
@@ -221,7 +199,7 @@ export async function getProductById(req, res) {
       data: product
     });
   } catch (error) {
-    return handleError(res, error);
+    return next(error);
   }
 }
 
@@ -229,8 +207,9 @@ export async function getProductById(req, res) {
  * Updates an active product by ID (PATCH /api/products/:id, ADMIN only).
  * @param {import("express").Request} req - Express request object.
  * @param {import("express").Response} res - Express response object.
+ * @param {import("express").NextFunction} next - Express next callback.
  */
-export async function updateProduct(req, res) {
+export async function updateProduct(req, res, next) {
   const id = parseId(req.params.id);
 
   if (!id) {
@@ -259,16 +238,18 @@ export async function updateProduct(req, res) {
       data: product
     });
   } catch (error) {
-    return handleError(res, error);
+    return next(error);
   }
 }
 
 /**
- * Adjusts or restocks an active product's inventory (PATCH /api/products/:id/stock, ADMIN only).
+ * Adjusts or restocks an active product's inventory atomically with ledger tracking
+ * (PATCH /api/products/:id/stock, ADMIN only).
  * @param {import("express").Request} req - Express request object.
  * @param {import("express").Response} res - Express response object.
+ * @param {import("express").NextFunction} next - Express next callback.
  */
-export async function adjustProductStock(req, res) {
+export async function adjustProductStock(req, res, next) {
   const id = parseId(req.params.id);
 
   if (!id) {
@@ -289,7 +270,11 @@ export async function adjustProductStock(req, res) {
   }
 
   try {
-    const product = await productService.adjustProductStock(id, parsed.data);
+    const product = await productService.adjustProductStock(
+      id,
+      parsed.data,
+      req.user.id
+    );
 
     return res.status(200).json({
       success: true,
@@ -297,7 +282,7 @@ export async function adjustProductStock(req, res) {
       data: product
     });
   } catch (error) {
-    return handleError(res, error);
+    return next(error);
   }
 }
 
@@ -305,8 +290,9 @@ export async function adjustProductStock(req, res) {
  * Soft-deletes (deactivates) a product by ID (DELETE /api/products/:id, ADMIN only).
  * @param {import("express").Request} req - Express request object.
  * @param {import("express").Response} res - Express response object.
+ * @param {import("express").NextFunction} next - Express next callback.
  */
-export async function deactivateProduct(req, res) {
+export async function deactivateProduct(req, res, next) {
   const id = parseId(req.params.id);
 
   if (!id) {
@@ -325,6 +311,6 @@ export async function deactivateProduct(req, res) {
       data: product
     });
   } catch (error) {
-    return handleError(res, error);
+    return next(error);
   }
 }

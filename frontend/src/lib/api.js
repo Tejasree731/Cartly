@@ -132,6 +132,16 @@ export const api = {
 
   // Forecast (CatBoost ML)
   getForecast: (includeDaily = true) =>
-    apiRequest(`/api/forecast?includeDaily=${includeDaily ? "true" : "false"}`)
+    apiRequest(`/api/forecast?includeDaily=${includeDaily ? "true" : "false"}`),
+
+  // Inventory Ledger
+  getStockMovements: (params = {}) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+    });
+    const str = qs.toString();
+    return apiRequest(`/api/inventory/movements${str ? `?${str}` : ""}`);
+  }
 };
 

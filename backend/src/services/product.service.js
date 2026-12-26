@@ -1,5 +1,8 @@
 import { Prisma } from "@prisma/client";
 import prisma from "../config/prisma.js";
+import { recordStockMovement } from "./inventory.service.js";
+
+const TX_OPTIONS = { maxWait: 5000, timeout: 15000 };
 
 const PRODUCT_INCLUDE = {
   category: {
@@ -136,20 +139,38 @@ async function ensureUniqueProductIdentifiers(normalized, excludeId) {
 
 /**
  * Creates a new product after validating SKU/barcode uniqueness and category/supplier existence.
+ * Records an opening-stock ADJUSTMENT ledger row when initial stock is greater than zero.
  * @param {object} data - Validated product creation payload.
+ * @param {number} userId - Authenticated admin user's ID.
  * @returns {Promise<object>} Newly created product with category and supplier info.
  */
-export async function createProduct(data) {
+export async function createProduct(data, userId) {
   const normalized = normalizeProductData(data);
 
   await ensureUniqueProductIdentifiers(normalized);
   await ensureActiveCategory(normalized.categoryId);
   await ensureActiveSupplier(normalized.supplierId);
 
-  const product = await prisma.product.create({
-    data: normalized,
-    include: PRODUCT_INCLUDE
-  });
+  const product = await prisma.$transaction(async (tx) => {
+    const created = await tx.product.create({
+      data: normalized,
+      include: PRODUCT_INCLUDE
+    });
+
+    if (created.stock > 0) {
+      await recordStockMovement(tx, {
+        type: "ADJUSTMENT",
+        quantity: created.stock,
+        stockBefore: 0,
+        stockAfter: created.stock,
+        note: "Opening stock on product creation",
+        productId: created.id,
+        userId
+      });
+    }
+
+    return created;
+  }, TX_OPTIONS);
 
   return formatProduct(product);
 }
@@ -262,46 +283,83 @@ export async function updateProduct(id, data) {
 }
 
 /**
- * Adjusts or sets an active product's stock atomically while preventing negative stock.
+ * Adjusts or sets an active product's stock atomically under a row lock,
+ * prevents negative stock, and records a StockMovement ledger entry.
  * @param {number} id - Product ID.
- * @param {{ mode: "ADD" | "SUBTRACT" | "SET", quantity: number }} adjustment - Stock adjustment instruction.
+ * @param {{ mode: "ADD" | "SUBTRACT" | "SET", quantity: number, type?: "ADJUSTMENT" | "PURCHASE", note: string }} adjustment
+ * @param {number} userId - Authenticated admin user's ID.
  * @returns {Promise<object>} Updated product record.
  */
-export async function adjustProductStock(id, { mode, quantity }) {
+export async function adjustProductStock(
+  id,
+  { mode, quantity, type = "ADJUSTMENT", note },
+  userId
+) {
   return prisma.$transaction(async (tx) => {
-    const existing = await tx.product.findFirst({
-      where: { id, isActive: true },
-      select: { id: true, name: true, stock: true }
-    });
+    // Lock the product row to eliminate lost updates across concurrent adjustments/sales.
+    const locked = await tx.$queryRaw(Prisma.sql`
+      SELECT id, name, stock, "isActive"
+      FROM products
+      WHERE id = ${id}
+      FOR UPDATE
+    `);
 
-    if (!existing) {
+    const existing = locked[0];
+    if (!existing || !existing.isActive) {
       throw createHttpError("Product not found", 404);
     }
 
-    let nextStock = existing.stock;
+    const stockBefore = Number(existing.stock);
+    let stockAfter = stockBefore;
+
     if (mode === "ADD") {
-      nextStock = existing.stock + quantity;
+      stockAfter = stockBefore + quantity;
     } else if (mode === "SUBTRACT") {
-      nextStock = existing.stock - quantity;
+      stockAfter = stockBefore - quantity;
     } else if (mode === "SET") {
-      nextStock = quantity;
+      stockAfter = quantity;
     }
 
-    if (nextStock < 0) {
+    if (stockAfter < 0) {
       throw createHttpError(
-        `Stock cannot go below 0 for "${existing.name}". Current stock: ${existing.stock}`,
+        `Stock cannot go below 0 for "${existing.name}". Current stock: ${stockBefore}`,
+        400
+      );
+    }
+
+    const delta = stockAfter - stockBefore;
+    if (delta === 0) {
+      throw createHttpError(
+        `Stock adjustment results in zero change for "${existing.name}"`,
+        400
+      );
+    }
+
+    if (type === "PURCHASE" && delta < 0) {
+      throw createHttpError(
+        "PURCHASE movement type can only be used when increasing stock",
         400
       );
     }
 
     const updated = await tx.product.update({
       where: { id },
-      data: { stock: nextStock },
+      data: { stock: stockAfter },
       include: PRODUCT_INCLUDE
     });
 
+    await recordStockMovement(tx, {
+      type,
+      quantity: delta,
+      stockBefore,
+      stockAfter,
+      note: note.trim(),
+      productId: id,
+      userId
+    });
+
     return formatProduct(updated);
-  });
+  }, TX_OPTIONS);
 }
 
 /**

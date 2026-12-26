@@ -219,7 +219,11 @@ export async function updateSaleStatus(req, res, next) {
   }
 
   try {
-    const sale = await saleService.updateSaleStatus(id, parsed.data.status);
+    const sale = await saleService.updateSaleStatus(
+      id,
+      parsed.data.status,
+      req.user.id
+    );
     return res.status(200).json({
       success: true,
       message: `Sale marked as ${parsed.data.status.toLowerCase()} and stock restored`,

@@ -57,7 +57,9 @@ export default function ProductsPage() {
 
   const [stockTarget, setStockTarget] = useState(null);
   const [stockMode, setStockMode] = useState("ADD");
+  const [stockType, setStockType] = useState("ADJUSTMENT");
   const [stockQty, setStockQty] = useState("10");
+  const [stockNote, setStockNote] = useState("");
   const [adjusting, setAdjusting] = useState(false);
 
   const fetchProducts = useCallback(async () => {
@@ -161,17 +163,25 @@ export default function ProductsPage() {
   function openAdjustStock(product) {
     setStockTarget(product);
     setStockMode("ADD");
+    setStockType("ADJUSTMENT");
     setStockQty("10");
+    setStockNote("");
   }
 
   async function handleAdjustStock(e) {
     e.preventDefault();
     if (!stockTarget) return;
+    if (stockNote.trim().length < 3) {
+      toast.error("Please enter a reason (at least 3 characters)");
+      return;
+    }
     setAdjusting(true);
     try {
       await api.adjustStock(stockTarget.id, {
         mode: stockMode,
-        quantity: Number(stockQty)
+        quantity: Number(stockQty),
+        type: stockMode === "ADD" ? stockType : "ADJUSTMENT",
+        note: stockNote.trim()
       });
       toast.success(`Stock updated for ${stockTarget.name}`);
       setStockTarget(null);
@@ -463,7 +473,10 @@ export default function ProductsPage() {
               <button
                 key={m.id}
                 type="button"
-                onClick={() => setStockMode(m.id)}
+                onClick={() => {
+                  setStockMode(m.id);
+                  if (m.id !== "ADD") setStockType("ADJUSTMENT");
+                }}
                 className={`py-2 rounded-lg border text-xs font-semibold transition-colors ${
                   stockMode === m.id
                     ? "bg-emerald-50 border-emerald-500 text-emerald-800"
@@ -474,12 +487,31 @@ export default function ProductsPage() {
               </button>
             ))}
           </div>
+          {stockMode === "ADD" && (
+            <Select
+              label="Movement Type"
+              value={stockType}
+              onChange={(e) => setStockType(e.target.value)}
+            >
+              <option value="ADJUSTMENT">Manual Adjustment</option>
+              <option value="PURCHASE">Supplier Purchase / Restock</option>
+            </Select>
+          )}
           <Input
             label="Quantity"
             type="number"
             min="0"
             value={stockQty}
             onChange={(e) => setStockQty(e.target.value)}
+            required
+          />
+          <Input
+            label="Reason / Note *"
+            placeholder="e.g. Supplier delivery #104, damaged items, cycle count"
+            value={stockNote}
+            onChange={(e) => setStockNote(e.target.value)}
+            minLength={3}
+            maxLength={255}
             required
           />
           <div className="text-xs text-slate-500 bg-slate-50 rounded-lg px-3 py-2">
