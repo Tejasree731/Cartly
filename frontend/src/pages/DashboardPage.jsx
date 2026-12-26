@@ -4,11 +4,12 @@ import {
   IndianRupee,
   ShoppingBag,
   AlertTriangle,
-  Package,
+  TrendingUp,
   Users,
   Sparkles,
   ArrowUpRight,
-  ShoppingCart
+  ShoppingCart,
+  PackageX
 } from "lucide-react";
 import {
   ResponsiveContainer,
@@ -67,12 +68,14 @@ export default function DashboardPage() {
     ...d,
     label: formatDate(d.date, { year: false })
   }));
+  const lowStockProducts = data?.lowStockProducts || [];
+  const outOfStockProducts = data?.outOfStockProducts || [];
 
   return (
     <div className="space-y-6">
       <PageHeader
         title={`Good day, ${user?.name?.split(" ")[0] || "Team"}`}
-        subtitle="Real-time overview of sales performance, stock health, and store activity."
+        subtitle="Real-time overview of revenue, gross profit, stock health, and store activity."
         actions={
           <>
             <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-xs font-medium">
@@ -103,7 +106,7 @@ export default function DashboardPage() {
         <StatCard
           label="Today's Revenue"
           value={formatCurrency(kpis.todayRevenue, true)}
-          hint={`${formatNumber(kpis.todaySales)} completed orders today`}
+          hint={`${formatNumber(kpis.todaySales)} orders · Profit ${formatCurrency(kpis.todayProfit, true)} (${kpis.todayMarginPercent ?? 0}%)`}
           icon={IndianRupee}
           tone="emerald"
         />
@@ -115,18 +118,18 @@ export default function DashboardPage() {
           tone="indigo"
         />
         <StatCard
-          label="Low Stock Alerts"
-          value={formatNumber(kpis.lowStockCount)}
-          hint={`${formatNumber(kpis.outOfStockCount)} out of stock`}
-          icon={AlertTriangle}
-          tone={kpis.lowStockCount > 0 ? "amber" : "emerald"}
+          label="Gross Profit"
+          value={formatCurrency(kpis.grossProfit, true)}
+          hint={`${kpis.profitMarginPercent ?? 0}% net margin · Cost ${formatCurrency(kpis.totalCost, true)}`}
+          icon={TrendingUp}
+          tone="sky"
         />
         <StatCard
-          label="Inventory Retail Value"
-          value={formatCurrency(kpis.inventoryRetailValue, true)}
-          hint={`${formatNumber(kpis.totalProducts)} products · ${formatNumber(kpis.totalCustomers)} customers`}
-          icon={Package}
-          tone="sky"
+          label="Low Stock Alerts"
+          value={formatNumber(kpis.lowStockCount)}
+          hint={`${formatNumber(kpis.outOfStockCount)} out of stock · Stock value ${formatCurrency(kpis.inventoryRetailValue, true)}`}
+          icon={AlertTriangle}
+          tone={kpis.lowStockCount > 0 ? "amber" : "emerald"}
         />
       </div>
 
@@ -135,8 +138,10 @@ export default function DashboardPage() {
         <Card className="p-5 lg:col-span-2">
           <div className="flex items-center justify-between mb-4">
             <div>
-              <h2 className="text-sm font-semibold text-slate-900">Revenue Trend</h2>
-              <p className="text-xs text-slate-500">Completed sales over the last {days} days</p>
+              <h2 className="text-sm font-semibold text-slate-900">Revenue & Profit Trend</h2>
+              <p className="text-xs text-slate-500">
+                Completed sales vs gross profit over the last {days} days ({data?.storeTimezone || "Asia/Kolkata"})
+              </p>
             </div>
             {isAdmin && (
               <Link
@@ -156,6 +161,10 @@ export default function DashboardPage() {
                     <stop offset="5%" stopColor="#059669" stopOpacity={0.22} />
                     <stop offset="95%" stopColor="#059669" stopOpacity={0} />
                   </linearGradient>
+                  <linearGradient id="profGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor="#4F46E5" stopOpacity={0.18} />
+                    <stop offset="95%" stopColor="#4F46E5" stopOpacity={0} />
+                  </linearGradient>
                 </defs>
                 <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
                 <XAxis dataKey="label" tick={{ fontSize: 11, fill: "#64748B" }} axisLine={false} tickLine={false} />
@@ -173,7 +182,10 @@ export default function DashboardPage() {
                     boxShadow: "0 10px 25px rgba(15,23,42,0.08)",
                     fontSize: "12px"
                   }}
-                  formatter={(value) => [formatCurrency(value), "Revenue"]}
+                  formatter={(value, name) => [
+                    formatCurrency(value),
+                    name === "profit" ? "Gross Profit" : "Revenue"
+                  ]}
                 />
                 <Area
                   type="monotone"
@@ -181,6 +193,13 @@ export default function DashboardPage() {
                   stroke="#059669"
                   strokeWidth={2.2}
                   fill="url(#revGrad)"
+                />
+                <Area
+                  type="monotone"
+                  dataKey="profit"
+                  stroke="#4F46E5"
+                  strokeWidth={2}
+                  fill="url(#profGrad)"
                 />
               </AreaChart>
             </ResponsiveContainer>
@@ -238,13 +257,86 @@ export default function DashboardPage() {
         </Card>
       </div>
 
+      {/* Stock Alerts Row: Out of Stock + Low Stock */}
+      {(outOfStockProducts.length > 0 || lowStockProducts.length > 0) && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <Card className="p-5">
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center gap-2">
+                <PackageX className="h-4 w-4 text-rose-600" />
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    Out of Stock ({kpis.outOfStockCount ?? outOfStockProducts.length})
+                  </h2>
+                  <p className="text-xs text-slate-500">Products with 0 units available</p>
+                </div>
+              </div>
+              <Link to="/products" className="text-xs font-medium text-emerald-600 hover:underline inline-flex items-center gap-0.5">
+                Restock <ArrowUpRight className="h-3.5 w-3.5" />
+              </Link>
+            </div>
+            {outOfStockProducts.length === 0 ? (
+              <div className="py-6 text-center text-xs text-slate-400">No out-of-stock products.</div>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {outOfStockProducts.map((p) => (
+                  <div key={p.id} className="py-2.5 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-900 truncate">{p.name}</div>
+                      <div className="text-[11px] text-slate-500 truncate">
+                        {p.sku}{p.supplier ? ` · ${p.supplier}` : ""}
+                      </div>
+                    </div>
+                    <Badge tone="rose">0 / min {p.minStock}</Badge>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+
+          <Card className="p-5">
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 text-amber-600" />
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    Low Stock Watchlist ({Math.max(0, (kpis.lowStockCount ?? 0) - (kpis.outOfStockCount ?? 0))})
+                  </h2>
+                  <p className="text-xs text-slate-500">Active stock at or below safety threshold</p>
+                </div>
+              </div>
+              <Link to="/products" className="text-xs font-medium text-emerald-600 hover:underline inline-flex items-center gap-0.5">
+                Manage <ArrowUpRight className="h-3.5 w-3.5" />
+              </Link>
+            </div>
+            {lowStockProducts.length === 0 ? (
+              <div className="py-6 text-center text-xs text-slate-400">No low-stock items right now.</div>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {lowStockProducts.map((p) => (
+                  <div key={p.id} className="py-2.5 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-slate-900 truncate">{p.name}</div>
+                      <div className="text-[11px] text-slate-500 truncate">
+                        {p.sku}{p.category ? ` · ${p.category}` : ""}{p.supplier ? ` · ${p.supplier}` : ""}
+                      </div>
+                    </div>
+                    <Badge tone="amber">{p.stock} / min {p.minStock}</Badge>
+                  </div>
+                ))}
+              </div>
+            )}
+          </Card>
+        </div>
+      )}
+
       {/* Bottom Row: Top Products + Recent Sales */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <Card className="p-5">
           <div className="flex items-center justify-between mb-4">
             <div>
               <h2 className="text-sm font-semibold text-slate-900">Top Selling Products</h2>
-              <p className="text-xs text-slate-500">By completed revenue</p>
+              <p className="text-xs text-slate-500">Revenue and gross profit contribution</p>
             </div>
             <Link to="/products" className="text-xs font-medium text-emerald-600 hover:underline inline-flex items-center gap-0.5">
               Inventory <ArrowUpRight className="h-3.5 w-3.5" />
@@ -279,8 +371,14 @@ export default function DashboardPage() {
                     axisLine={false}
                     tickLine={false}
                   />
-                  <Tooltip formatter={(value) => [formatCurrency(value), "Revenue"]} />
-                  <Bar dataKey="revenue" fill="#4F46E5" radius={[0, 6, 6, 0]} barSize={18} />
+                  <Tooltip
+                    formatter={(value, name) => [
+                      formatCurrency(value),
+                      name === "profit" ? "Gross Profit" : "Revenue"
+                    ]}
+                  />
+                  <Bar dataKey="revenue" fill="#4F46E5" radius={[0, 6, 6, 0]} barSize={14} />
+                  <Bar dataKey="profit" fill="#059669" radius={[0, 6, 6, 0]} barSize={14} />
                 </BarChart>
               </ResponsiveContainer>
             </div>
@@ -342,7 +440,7 @@ export default function DashboardPage() {
         <Card className="p-5">
           <div className="flex items-center justify-between mb-3">
             <div>
-              <h2 className="text-sm font-semibold text-slate-900">Revenue by Category</h2>
+              <h2 className="text-sm font-semibold text-slate-900">Revenue & Margin by Category</h2>
               <p className="text-xs text-slate-500">Contribution across your catalog</p>
             </div>
             <Users className="h-4 w-4 text-slate-300" />
@@ -351,15 +449,15 @@ export default function DashboardPage() {
             {data.categorySales.map((cat) => (
               <div
                 key={cat.category}
-                className="rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-3 flex items-center justify-between"
+                className="rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-3 flex items-center justify-between gap-2"
               >
-                <div>
-                  <div className="text-xs font-semibold text-slate-800">{cat.category}</div>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-800 truncate">{cat.category}</div>
                   <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
-                    {formatNumber(cat.unitsSold)} units sold
+                    {formatNumber(cat.unitsSold)} units · Profit {formatCurrency(cat.profit, true)} ({cat.marginPercent ?? 0}%)
                   </div>
                 </div>
-                <div className="text-sm font-bold text-slate-900 tabular-nums">
+                <div className="text-sm font-bold text-slate-900 tabular-nums shrink-0">
                   {formatCurrency(cat.revenue, true)}
                 </div>
               </div>
@@ -370,4 +468,3 @@ export default function DashboardPage() {
     </div>
   );
 }
-
